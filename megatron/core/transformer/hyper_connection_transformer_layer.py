@@ -4,7 +4,7 @@
 from __future__ import annotations
 
 import warnings
-from typing import Optional
+from typing import TYPE_CHECKING, Optional
 
 from torch import Tensor
 
@@ -28,6 +28,10 @@ from megatron.core.transformer.transformer_layer_mixins import (
     TECudaGraphHyperConnectionTransformerLayerMixin,
 )
 from megatron.core.typed_torch import apply_module
+
+
+if TYPE_CHECKING:
+    from megatron.core.transformer.hyper_connection import SinglePassMHCState
 
 
 class HyperConnectionTransformerLayer(
@@ -223,6 +227,7 @@ class HyperConnectionTransformerLayer(
         *,
         is_mlp: bool,
         recompute_context: ResidualStreamRecomputeContext | None,
+        mhc_state: 'SinglePassMHCState | None' = None,
     ) -> tuple[Tensor, ResidualConnectionState]:
         """Read through the current owner, preserving its activation dtype."""
         if recompute_context is not None:
@@ -231,10 +236,11 @@ class HyperConnectionTransformerLayer(
             )
         owner = self.mlp_hyper_connection if is_mlp else self.self_attention_hyper_connection
         # Pass replay state to the adapter while preserving the shared schedule's
-        # existing mHC norm and offload behavior.
+        # existing mHC norm and offload behavior. Single-pass mHC rides the
+        # execution context so the owner forward receives the forward-local mix.
         return apply_module(connection)(
             hidden_states,
-            execution_context=HyperConnectionExecutionContext(owner),
+            execution_context=HyperConnectionExecutionContext(owner, mhc_state=mhc_state),
             recompute_context=self._residual_recompute_context(is_mlp=is_mlp),
         )
 
@@ -264,16 +270,30 @@ class HyperConnectionTransformerLayer(
             recompute_context=self._residual_recompute_context(is_mlp=is_mlp),
         )
 
-    def _run_input_layernorm(self, hidden_states):
-        """Use the shared attention schedule with the call's mHC norm manager."""
+    def _run_input_layernorm(self, hidden_states, mhc_state: SinglePassMHCState | None = None):
+        """Use the shared attention schedule with the call's mHC norm manager.
+
+        ``mhc_state`` carries the single-pass forward-local mix down to the
+        hyper-connection owner through the shared residual-read dispatch.
+        """
         context = self._mhc_recompute_context
         return super()._run_input_layernorm(
-            hidden_states, mhc_recompute_manager=context.manager if context is not None else None
+            hidden_states,
+            mhc_recompute_manager=context.manager if context is not None else None,
+            mhc_state=mhc_state,
         )
 
-    def _pre_mlp_layernorm_and_residual(self, hidden_states):
-        """Use the shared MLP schedule with the call's mHC norm manager."""
+    def _pre_mlp_layernorm_and_residual(
+        self, hidden_states, mhc_state: SinglePassMHCState | None = None
+    ):
+        """Use the shared MLP schedule with the call's mHC norm manager.
+
+        ``mhc_state`` carries the single-pass forward-local mix down to the
+        hyper-connection owner through the shared residual-read dispatch.
+        """
         context = self._mhc_recompute_context
         return super()._pre_mlp_layernorm_and_residual(
-            hidden_states, mhc_recompute_manager=context.manager if context is not None else None
+            hidden_states,
+            mhc_recompute_manager=context.manager if context is not None else None,
+            mhc_state=mhc_state,
         )
