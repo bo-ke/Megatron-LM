@@ -1166,6 +1166,15 @@ def num_floating_point_operations(
         )
         return 3 * forward + expanded
 
+    # DeepSeek-V4.1 reports FLOPs through its own owner-based estimate.
+    args = get_args()
+    if getattr(args, 'dsv4_version', 'v4') == 'v4.1':
+        from megatron.training.models.deepseek_v41 import estimate_v41_training_flops
+
+        return estimate_v41_training_flops(
+            args, total_real_tokens_in_batch, seqlen_squared_sum_in_batch
+        )
+
     # Keep legacy non-SiLU GLU accounting unchanged.
     legacy_config = copy.copy(transformer_cfg)
     legacy_config.gated_linear_unit = swiglu
@@ -3441,6 +3450,8 @@ def _get_indexer_logging_layer_counts(model_config) -> tuple[int, int | None]:
     """Return tracker slots and active CSA indexer modules for loss logging."""
     transformer_cfg = model_config.transformer
     tracker_layers = transformer_cfg.num_layers + (transformer_cfg.mtp_num_layers or 0)
+    if getattr(get_args(), 'dsv4_version', 'v4') == 'v4.1':
+        return tracker_layers, len(get_args().csa2_index_source_layers)
     if transformer_cfg.csa_compress_ratios is None:
         return tracker_layers, None
 
