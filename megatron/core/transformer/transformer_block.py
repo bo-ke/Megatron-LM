@@ -23,6 +23,9 @@ from megatron.core.packed_seq_params import PackedSeqParams
 from megatron.core.pipeline_parallel.utils import is_vp_first_stage, is_vp_last_stage
 from megatron.core.process_groups_config import ProcessGroupCollection
 from megatron.core.recompute import checkpointed_forward
+from megatron.core.transformer.decoderlayer_act_offload import (
+    decoderlayer_act_offload_context,
+)
 from megatron.core.tensor_observation import observe_layer_residuals
 from megatron.core.transformer.cuda_graphs import annotate_first_last_layer
 from megatron.core.transformer.enums import InferenceCudaGraphScope, LayerType
@@ -706,20 +709,28 @@ class TransformerBlock(GraphableMegatronModule, MegatronModule):
         with rng_context, outer_quantization_context:
             # Forward pass.
             if self.config.recompute_granularity == 'full' and self.training:
-                checkpointed_result = checkpointed_forward(
-                    self,
-                    hidden_states=hidden_states,
-                    attention_mask=attention_mask,
-                    context=context,
-                    context_mask=context_mask,
-                    rotary_pos_emb=rotary_pos_emb,
-                    attention_bias=attention_bias,
-                    packed_seq_params=packed_seq_params,
-                    use_inner_quantization_context=use_inner_quantization_context,
-                    padding_mask=padding_mask,
-                    extract_layer_indices=extract_layer_indices,
-                    layer_offset=layer_offset,
+                _dla_offload_cm = (
+                    decoderlayer_act_offload_context(
+                        self.config, hidden_states.shape, layer_offset
+                    )
+                    if getattr(self.config, "decoderlayer_act_offload", False)
+                    else nullcontext()
                 )
+                with _dla_offload_cm:
+                    checkpointed_result = checkpointed_forward(
+                        self,
+                        hidden_states=hidden_states,
+                        attention_mask=attention_mask,
+                        context=context,
+                        context_mask=context_mask,
+                        rotary_pos_emb=rotary_pos_emb,
+                        attention_bias=attention_bias,
+                        packed_seq_params=packed_seq_params,
+                        use_inner_quantization_context=use_inner_quantization_context,
+                        padding_mask=padding_mask,
+                        extract_layer_indices=extract_layer_indices,
+                        layer_offset=layer_offset,
+                    )
                 # Handle return value from _checkpointed_forward
                 if len(extract_layer_indices) > 0:
                     # (hidden_states, intermediate_hidden_states) tuple

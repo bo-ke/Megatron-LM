@@ -1785,6 +1785,16 @@ class TransformerConfig(ModelParallelConfig):
     Fine-grained activation offloading is a module-level offloading method
     instead of a layer-level offloading method like cpu_offloading."""
 
+    decoderlayer_act_offload: bool = False
+    """If True, offload each selected decoder layer's boundary input (the full-recompute
+    checkpoint input) to CPU and reload it in backward. Paddle-style graph-free offload;
+    only meaningful with recompute_granularity='full'. See decoderlayer_act_offload.py."""
+
+    decoderlayer_act_offload_layers: str = "all"
+    """Which layers to offload (global layer index). "all" = every layer;
+    "mod:N:R" = layers where idx % N == R; "0,2,4" = explicit index set.
+    Mirrors Paddle's decoderlayer_act_offload_settings type=mod / layer_idxs."""
+
     offload_modules: Optional[list[str]] = field(default_factory=list)
     """The submodules to offload its input.
     choices: "attn_norm", "qkv_linear", "core_attn", "attn_proj",
