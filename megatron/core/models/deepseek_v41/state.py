@@ -177,7 +177,10 @@ class V41StateCodec:
         packed = self.packed(state)
         if packed is not None:
             result.thd_layout = build_csa2_thd_layout(
-                packed, self.shape.sequence, cp_group=self.cp_group
+                packed,
+                self.shape.sequence,
+                cp_group=self.cp_group,
+                cache=getattr(c, 'csa2_fast_thd_layout', False),
             )
             if prior:
                 result.compressed_layout = result.thd_layout.for_compression(

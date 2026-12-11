@@ -9,8 +9,10 @@ Selection is discrete; indexer supervision keeps the original projection graph.
 
 from __future__ import annotations
 
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 import torch
 import torch.nn.functional as F
@@ -43,8 +45,38 @@ except ImportError:
 
 # Score tiles are transient, including on the candidate-source layer. The
 # unavoidable output is [queries, topk_blocks], never [queries, global keys].
-_SCORE_CHUNK_MAX_BYTES = 32 * 1024 * 1024
+_DEFAULT_SCORE_CHUNK_MB = 256
 _QUERY_CHUNK_SIZE = 2048
+
+
+@dataclass
+class _CSA2RecomputeContext:
+    """Per-checkpoint-invocation cache for discrete @torch.no_grad() CSA2 selections."""
+
+    cache: dict[str, Any]
+    is_replay: bool
+
+
+_CSA2_RECOMPUTE_CTX: ContextVar[_CSA2RecomputeContext | None] = ContextVar(
+    "_CSA2_RECOMPUTE_CTX", default=None
+)
+
+
+def get_csa2_recompute_context() -> _CSA2RecomputeContext | None:
+    """Return the active CSA2 full-recompute cache context, if any."""
+    return _CSA2_RECOMPUTE_CTX.get()
+
+
+@contextmanager
+def csa2_recompute_context(cache: dict[str, Any], *, is_replay: bool):
+    """Bind a per-invocation recompute cache for one checkpointed CSA2 layer call."""
+    token = _CSA2_RECOMPUTE_CTX.set(_CSA2RecomputeContext(cache=cache, is_replay=is_replay))
+    try:
+        yield
+    finally:
+        _CSA2_RECOMPUTE_CTX.reset(token)
+        if is_replay:
+            cache.clear()
 
 
 @dataclass(frozen=True)
@@ -154,7 +186,7 @@ if HAVE_TRITON:
             (keys < tl.minimum(length, NUM_KEYS)) & (offsets[None, :] < BLOCK_SIZE),
             other=-float("inf"),
         )
-        maxima = tl.max(values, 1)
+        maxima = tl.max(values, 1) + 0.0
         maxima = tl.where(
             (length > 0) & (block_ids == (length - 1) // BLOCK_SIZE), float("inf"), maxima
         )
@@ -212,10 +244,64 @@ if HAVE_TRITON:
             num_equal += tl.sum(equal.to(tl.int32), 0)
         tl.store(lengths + row, num_selected)
 
+    @triton.jit
+    def _compact_selected_kernel(
+        top_indices,
+        top_values,
+        block_lengths,
+        output,
+        lengths,
+        TOPK: tl.constexpr,
+        TILE_TOPK: tl.constexpr,
+    ):
+        """Filter invalid/-inf entries from already-sorted deterministic Top-K winners."""
+        row = tl.program_id(0)
+        count = tl.load(block_lengths + row)
+        cols = tl.arange(0, TILE_TOPK)
+        in_bounds = cols < TOPK
+        ids = tl.load(top_indices + row * TOPK + cols, in_bounds, other=-1)
+        vals = tl.load(top_values + row * TOPK + cols, in_bounds, other=-float("inf"))
+        valid = in_bounds & (ids >= 0) & (ids < count) & (vals > -float("inf"))
+        ranks = tl.cumsum(valid.to(tl.int32), 0) - 1
+        num_selected = tl.sum(valid.to(tl.int32), 0)
+        tl.store(output + row * TOPK + ranks, ids, valid)
+        tl.store(output + row * TOPK + cols, -1, in_bounds & (cols >= num_selected))
+        tl.store(lengths + row, num_selected)
+
+    @triton.jit
+    def _compact_sort_selected_kernel(
+        top_indices,
+        top_values,
+        block_lengths,
+        output,
+        lengths,
+        TOPK: tl.constexpr,
+        TILE_TOPK: tl.constexpr,
+    ):
+        """Filter invalid/-inf entries and sort tie-broken Top-K winners in O(K log K)."""
+        row = tl.program_id(0)
+        count = tl.load(block_lengths + row)
+        cols = tl.arange(0, TILE_TOPK)
+        in_bounds = cols < TOPK
+        ids = tl.load(top_indices + row * TOPK + cols, in_bounds, other=-1)
+        vals = tl.load(top_values + row * TOPK + cols, in_bounds, other=-float("inf"))
+        valid = in_bounds & (ids >= 0) & (ids < count) & (vals > -float("inf"))
+        sentinel = 2147483647
+        sorted_ids = tl.sort(tl.where(valid, ids, sentinel))
+        num_selected = tl.sum(valid.to(tl.int32), 0)
+        out_vals = tl.where(sorted_ids == sentinel, -1, sorted_ids)
+        tl.store(output + row * TOPK + cols, out_vals, in_bounds)
+        tl.store(lengths + row, num_selected)
+
 
 @torch.no_grad()
 def _select_blocks(
-    scores: Tensor, visible: Tensor, topk_blocks: int, block_size: int
+    scores: Tensor,
+    visible: Tensor,
+    topk_blocks: int,
+    block_size: int,
+    *,
+    fast_compact: bool = True,
 ) -> CSA2CandidateBlocks:
     """Reduce one score chunk and reuse cuDNN radix selection on its block maxima."""
     rows, width = scores.shape
@@ -239,29 +325,71 @@ def _select_blocks(
         32,
         triton.next_power_of_2(block_size),
     )
-    indices, lengths = select_compact_positions(block_scores, block_lengths, topk)
+    indices, lengths = select_compact_positions(
+        block_scores, block_lengths, topk, fast_compact=fast_compact
+    )
     return CSA2CandidateBlocks(indices, lengths, block_size)
 
 
 @torch.no_grad()
 def select_compact_positions(
-    scores: Tensor, valid_lengths: Tensor, topk: int
+    scores: Tensor, valid_lengths: Tensor, topk: int, *, fast_compact: bool = True
 ) -> tuple[Tensor, Tensor]:
     """Reuse radix Top-K and compact exact winners with stable boundary ties.
 
-    FP32 score rows must be 32-byte aligned; masked positions contain -inf.
-    Valid output positions are sorted, followed by -1. Candidate block scores
-    may contain +inf to retain the newest block.
+    FP32 score rows must be 32-byte aligned; masked positions contain -inf, and
+    zeros must be canonical +0.0 under ``fast_compact=True``. Valid output
+    positions are sorted, followed by -1. Candidate block scores may contain
+    +inf to retain the newest block.
     """
     rows, score_stride = scores.shape
     if scores.stride(0) % 8 or scores.stride(1) != 1 or not 0 < topk <= score_stride:
         raise ValueError("Radix scores require aligned rows and 0 < topk <= row width")
     fused_sparse_attention._ensure_dsa_namespace()
+    indices = torch.empty((rows, topk), dtype=torch.int32, device=scores.device)
+    lengths = torch.empty_like(valid_lengths)
+    if fast_compact:
+        # Compact only the K radix Top-K winners instead of scanning the full score row twice;
+        # use tie_break=1 + in-register sort for topk <= 512, deterministic=True above 512.
+        use_det = topk > 512 and not (
+            torch.cuda.get_device_capability(scores.device) == (12, 0) and score_stride > 16384
+        )
+        if use_det:
+            result = fused_sparse_attention._DSA.indexer_top_k_wrapper(
+                scores, valid_lengths, top_k=topk, next_n=1, return_val=True, deterministic=True
+            )
+            _compact_selected_kernel[(rows,)](
+                result["indices"],
+                result["values"],
+                valid_lengths,
+                indices,
+                lengths,
+                topk,
+                triton.next_power_of_2(topk),
+            )
+        else:
+            result = fused_sparse_attention._DSA.indexer_top_k_wrapper(
+                scores,
+                valid_lengths,
+                top_k=topk,
+                next_n=1,
+                return_val=True,
+                tie_break=1,
+                deterministic=False,
+            )
+            _compact_sort_selected_kernel[(rows,)](
+                result["indices"],
+                result["values"],
+                valid_lengths,
+                indices,
+                lengths,
+                topk,
+                triton.next_power_of_2(topk),
+            )
+        return indices, lengths
     result = fused_sparse_attention._DSA.indexer_top_k_wrapper(
         scores, valid_lengths, top_k=topk, next_n=1, return_val=False
     )
-    indices = torch.empty((rows, topk), dtype=torch.int32, device=scores.device)
-    lengths = torch.empty_like(valid_lengths)
     _compact_blocks_kernel[(rows,)](
         scores,
         result["indices"],
@@ -295,6 +423,11 @@ def fused_candidate_blocks(
     When ``token_topk`` is supplied, select this layer's token Top-K from the
     same score tiles before releasing them. Candidates never restrict that Top-K.
     """
+    recompute_ctx = get_csa2_recompute_context()
+    cache_key = ("candidate_blocks", topk_blocks, block_size, token_topk)
+    if recompute_ctx is not None and recompute_ctx.is_replay and cache_key in recompute_ctx.cache:
+        return recompute_ctx.cache.pop(cache_key)
+
     q, k, weights = inputs.q, inputs.k, inputs.weights
     ratio, thd_layout = inputs.ratio, inputs.thd_layout
     if ratio not in (1, 2) or topk_blocks < 0 or block_size <= 0:
@@ -325,13 +458,18 @@ def fused_candidate_blocks(
             indices.reshape(*output_shape, width), lengths.reshape(output_shape), block_size
         )
         if token_topk is None:
+            if recompute_ctx is not None and not recompute_ctx.is_replay:
+                recompute_ctx.cache[cache_key] = blocks
             return blocks
         if thd_layout is not None:
             starts = inputs.starts.unsqueeze(-1)
             selected = torch.where(token_indices >= 0, token_indices + starts, -1)
         else:
             selected = token_indices
-        return selected.reshape(*output_shape, token_width), blocks
+        selected = selected.reshape(*output_shape, token_width)
+        if recompute_ctx is not None and not recompute_ctx.is_replay:
+            recompute_ctx.cache[cache_key] = (selected, blocks)
+        return selected, blocks
 
     if q.shape[0] == 0 or k.shape[0] == 0 or max_k == 0:
         return result()
@@ -340,9 +478,11 @@ def fused_candidate_blocks(
     cu_q, cu_k, max_q, score_max_k = inputs.packed_metadata
     causal_offsets = inputs.packed_causal_offsets
     # Account for cuDNN's four-float row alignment. Even a single very long
-    # row needs its own score buffer; otherwise cap the chunk at 32 MiB.
+    # row needs its own score buffer; otherwise cap the chunk at score_chunk_mb.
     row_bytes = ((score_max_k + 3) // 4 * 4) * 4
-    chunk_size = min(_QUERY_CHUNK_SIZE, max(1, _SCORE_CHUNK_MAX_BYTES // row_bytes))
+    score_chunk_bytes = max(1, int(getattr(inputs, "score_chunk_mb", _DEFAULT_SCORE_CHUNK_MB))) * 1024 * 1024
+    fast_compact = bool(getattr(inputs, "fast_compact", True))
+    chunk_size = min(_QUERY_CHUNK_SIZE, max(1, score_chunk_bytes // row_bytes))
     kernel_k = k
     precision_kwargs = dict(precision=precision)
     if precision == "mxfp8":
@@ -418,13 +558,17 @@ def fused_candidate_blocks(
             if scores.stride(0) % 8 or aligned > scores.shape[1]:
                 token_scores = F.pad(scores, (0, aligned - scores.shape[1]), value=-torch.inf)
             selected_tokens, _ = select_compact_positions(
-                token_scores, visible[start:end], token_width
+                token_scores, visible[start:end], token_width, fast_compact=fast_compact
             )
             token_indices[start:end].copy_(selected_tokens)
             del token_scores, selected_tokens
         if topk_blocks:
             selected = _select_blocks(
-                scores[:, :max_k], visible[start:end], topk_blocks, block_size
+                scores[:, :max_k],
+                visible[start:end],
+                topk_blocks,
+                block_size,
+                fast_compact=fast_compact,
             )
             indices[start:end].copy_(selected.indices)
             lengths[start:end].copy_(selected.lengths)

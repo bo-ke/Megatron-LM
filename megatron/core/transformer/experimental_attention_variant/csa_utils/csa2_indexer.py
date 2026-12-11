@@ -24,7 +24,11 @@ from megatron.core.ops.attention.csa.indexer_quantization import (
 )
 
 from . import fused_sparse_attention
-from .csa2_candidates import CSA2CandidateBlocks, select_compact_positions
+from .csa2_candidates import (
+    CSA2CandidateBlocks,
+    get_csa2_recompute_context,
+    select_compact_positions,
+)
 from .csa2_teacher_lse import fused_csa_window_lse
 from .thd_utils import CSA2THDCompressionLayout, CSA2THDLayout
 
@@ -39,8 +43,8 @@ except ImportError:
     HAVE_TRITON = False
 
 
-_QUERY_CHUNK_SIZE = 128
-_SCORE_CHUNK_MAX_BYTES = 32 * 1024 * 1024
+_DEFAULT_QUERY_CHUNK_SIZE = 2048
+_DEFAULT_INDEXER_CHUNK_MB = 256
 
 
 @dataclass(frozen=True)
@@ -68,6 +72,10 @@ class CSA2IndexerInputs:
     candidates: CSA2CandidateBlocks | None = None
     thd_layout: CSA2THDLayout | None = None
     compressed_layout: CSA2THDCompressionLayout | None = None
+    fast_compact: bool = True
+    score_chunk_mb: int = 256
+    indexer_chunk_mb: int = _DEFAULT_INDEXER_CHUNK_MB
+    query_chunk_size: int = _DEFAULT_QUERY_CHUNK_SIZE
 
     @cached_property
     def packed_metadata(self) -> tuple[Tensor, Tensor, int, int]:
@@ -124,6 +132,11 @@ def prepare_csa2_indexer_inputs(
     compressed_layout: CSA2THDCompressionLayout | None = None,
     *,
     k_flat: Tensor | None = None,
+    config=None,
+    fast_compact: bool | None = None,
+    score_chunk_mb: int | None = None,
+    indexer_chunk_mb: int | None = None,
+    query_chunk_size: int | None = None,
 ) -> CSA2IndexerInputs:
     """Pack projections once, using the Full owner's prepared K when supplied.
 
@@ -165,6 +178,18 @@ def prepare_csa2_indexer_inputs(
         ):
             raise ValueError("CSA2 shared flat indexer K must match its projected keys")
         k = k_flat
+    if fast_compact is None:
+        fast_compact = bool(getattr(config, "csa2_fast_compact", True))
+    if score_chunk_mb is None:
+        score_chunk_mb = int(getattr(config, "csa2_score_chunk_mb", 256))
+    if indexer_chunk_mb is None:
+        indexer_chunk_mb = int(
+            getattr(config, "csa2_indexer_chunk_mb", _DEFAULT_INDEXER_CHUNK_MB)
+        )
+    if query_chunk_size is None:
+        query_chunk_size = int(
+            getattr(config, "csa2_indexer_query_chunk", _DEFAULT_QUERY_CHUNK_SIZE)
+        )
     return CSA2IndexerInputs(
         q=q.contiguous(),
         k=k.contiguous(),
@@ -179,12 +204,21 @@ def prepare_csa2_indexer_inputs(
         candidates=candidates,
         thd_layout=thd_layout,
         compressed_layout=compressed_layout,
+        fast_compact=fast_compact,
+        score_chunk_mb=score_chunk_mb,
+        indexer_chunk_mb=indexer_chunk_mb,
+        query_chunk_size=query_chunk_size,
     )
 
 
-def _chunk_rows(width: int) -> int:
+def _chunk_rows(
+    width: int,
+    chunk_mb: int = _DEFAULT_INDEXER_CHUNK_MB,
+    query_chunk: int = _DEFAULT_QUERY_CHUNK_SIZE,
+) -> int:
     # A loss chunk has scores, teacher mass, and (in backward) score gradients.
-    return min(_QUERY_CHUNK_SIZE, max(1, _SCORE_CHUNK_MAX_BYTES // (max(width, 1) * 12)))
+    budget_bytes = max(1, int(chunk_mb)) * 1024 * 1024
+    return min(max(1, int(query_chunk)), max(1, budget_bytes // (max(width, 1) * 12)))
 
 
 @torch.compile
@@ -210,11 +244,18 @@ def fused_mxfp8_topk(inputs: CSA2IndexerInputs, topk: int) -> Tensor:
     global keys. Dispatch-local scratch and host-known bounds keep capture
     independent of live prefix values without a second workspace/cache API.
     """
+    recompute_ctx = get_csa2_recompute_context()
+    cache_key = ("mxfp8_topk", topk)
+    if recompute_ctx is not None and recompute_ctx.is_replay and cache_key in recompute_ctx.cache:
+        return recompute_ctx.cache.pop(cache_key)
     q, k, weights = inputs.q, inputs.k, inputs.weights
     width = min(topk, inputs.key_capacity)
     shape = (*inputs.output_shape, width)
     if q.shape[0] == 0 or k.shape[0] == 0 or width == 0 or inputs.max_keys == 0:
-        return torch.full(shape, -1, dtype=torch.int32, device=q.device)
+        out = torch.full(shape, -1, dtype=torch.int32, device=q.device)
+        if recompute_ctx is not None and not recompute_ctx.is_replay:
+            recompute_ctx.cache[cache_key] = out
+        return out
     heads = q.shape[-2]
     weights = (weights.float() * (q.shape[-1] ** -0.5 * heads**-0.5)).to(weights.dtype)
     if heads == 32:
@@ -267,7 +308,10 @@ def fused_mxfp8_topk(inputs: CSA2IndexerInputs, topk: int) -> Tensor:
         indices = indices + inputs.starts[:, None]
     sentinel = torch.iinfo(torch.int32).max
     indices = indices.masked_fill(~valid, sentinel).sort(-1).values
-    return indices.masked_fill(indices == sentinel, -1).reshape(shape).contiguous()
+    out = indices.masked_fill(indices == sentinel, -1).reshape(shape).contiguous()
+    if recompute_ctx is not None and not recompute_ctx.is_replay:
+        recompute_ctx.cache[cache_key] = out
+    return out
 
 
 if HAVE_TRITON:
@@ -364,7 +408,7 @@ if HAVE_TRITON:
         w = tl.load(weights + row * HEADS + h, h < HEADS, other=0.0).to(tl.float32) * SCALE
         if ROUND_WEIGHTS:
             w = w.to(tl.bfloat16).to(tl.float32)
-        result = tl.sum(tl.maximum(dots, 0.0) * w[:, None], 0)
+        result = tl.sum(tl.maximum(dots, 0.0) * w[:, None], 0) + 0.0
         tl.store(
             scores + row * STRIDE + cols, tl.where(valid, result, -float("inf")), cols < STRIDE
         )
@@ -633,6 +677,10 @@ def _score_chunk(
 @torch.no_grad()
 def fused_candidate_topk(inputs: CSA2IndexerInputs, topk: int, precision: str) -> Tensor:
     """Score only candidate blocks and select sorted local/physical key positions."""
+    recompute_ctx = get_csa2_recompute_context()
+    cache_key = ("candidate_topk", topk)
+    if recompute_ctx is not None and recompute_ctx.is_replay and cache_key in recompute_ctx.cache:
+        return recompute_ctx.cache.pop(cache_key)
     if not HAVE_TRITON or not inputs.q.is_cuda:
         raise RuntimeError("Fused CSA2 Reindex requires CUDA and Triton")
     if precision not in ("bf16", "mxfp8"):
@@ -650,14 +698,17 @@ def fused_candidate_topk(inputs: CSA2IndexerInputs, topk: int, precision: str) -
     candidate = inputs.candidates
     width = candidate.indices.shape[-1] * candidate.block_size
     if q.shape[0] == 0 or k.shape[0] == 0 or width == 0 or topk == 0:
+        if recompute_ctx is not None and not recompute_ctx.is_replay:
+            recompute_ctx.cache[cache_key] = output
         return output
     ids = candidate.indices.reshape(q.shape[0], -1).contiguous()
     counts = candidate.lengths.reshape(-1).contiguous()
     stride = triton.cdiv(max(width, topk), 8) * 8
     flat_output = output.reshape(q.shape[0], topk)
     kernel_k, k_scale = quantize_indexer_mxfp8_logical(k) if precision == "mxfp8" else (k, None)
-    for start in range(0, q.shape[0], _chunk_rows(stride)):
-        end = min(start + _chunk_rows(stride), q.shape[0])
+    step = _chunk_rows(stride, inputs.indexer_chunk_mb, inputs.query_chunk_size)
+    for start in range(0, q.shape[0], step):
+        end = min(start + step, q.shape[0])
         kernel_q, q_scale = (
             quantize_indexer_mxfp8_logical(q[start:end])
             if precision == "mxfp8"
@@ -680,7 +731,10 @@ def fused_candidate_topk(inputs: CSA2IndexerInputs, topk: int, precision: str) -
             k_scale=k_scale,
         )
         slots, _ = select_compact_positions(
-            scores, torch.full_like(counts[start:end], stride), topk
+            scores,
+            torch.full_like(counts[start:end], stride),
+            topk,
+            fast_compact=inputs.fast_compact,
         )
         _map_selected_kernel[(end - start,)](
             slots,
@@ -697,6 +751,8 @@ def fused_candidate_topk(inputs: CSA2IndexerInputs, topk: int, precision: str) -
             triton.next_power_of_2(topk),
         )
         del scores, slots
+    if recompute_ctx is not None and not recompute_ctx.is_replay:
+        recompute_ctx.cache[cache_key] = output
     return output
 
 
@@ -755,6 +811,7 @@ def _precompute_indexer_loss(
     options,
     *,
     full_lse=False,
+    skip_gradients=False,
 ):
     """Consume each score/target tile once for KL and unit-loss gradients.
 
@@ -762,7 +819,11 @@ def _precompute_indexer_loss(
     chunk, then round to their input dtype. Retain gradients instead of teacher
     tensors, projections, scores or targets until the main backward.
     """
-    width, mode, block_size, scale, coefficient = options
+    width, mode, block_size, scale, coefficient, chunk_mb, query_chunk = (
+        (*options, _DEFAULT_INDEXER_CHUNK_MB, _DEFAULT_QUERY_CHUNK_SIZE)
+        if len(options) == 5
+        else options
+    )
     stride = triton.cdiv(width, 8) * 8
     rows = q.shape[0]
     if rows == 0 or k.shape[0] == 0 or width == 0:
@@ -793,11 +854,13 @@ def _precompute_indexer_loss(
         )
         lse = full
     losses = torch.empty((rows,), device=q.device, dtype=torch.float32)
-    dq, dw = torch.empty_like(q), torch.empty_like(weights)
-    dk = torch.zeros_like(k, dtype=torch.float32)
-    unit = q.new_ones((), dtype=torch.float32)
-    for start in range(0, rows, _chunk_rows(stride)):
-        end = min(start + _chunk_rows(stride), rows)
+    if not skip_gradients:
+        dq, dw = torch.empty_like(q), torch.empty_like(weights)
+        dk = torch.zeros_like(k, dtype=torch.float32)
+        unit = q.new_ones((), dtype=torch.float32)
+    step = _chunk_rows(stride, chunk_mb, query_chunk)
+    for start in range(0, rows, step):
+        end = min(start + step, rows)
         bounds = (ids[start:end], counts[start:end], starts[start:end], visible[start:end])
         scores = _score_chunk(
             q[start:end],
@@ -824,6 +887,9 @@ def _precompute_indexer_loss(
         _loss_kernel[(end - start,)](
             scores, target, stats, losses[start:end], divisor, stride, coefficient, 1024
         )
+        if skip_gradients:
+            del scores, target, stats
+            continue
         # Turn the score tile into dScore while its target and row stats are live.
         _loss_grad_kernel[(end - start, triton.cdiv(stride, 1024))](
             scores, target, stats, divisor, unit, scores, stride, coefficient, 1024
@@ -853,6 +919,14 @@ def _precompute_indexer_loss(
         dq[start:end].copy_(dq_chunk)
         dw[start:end].copy_(dw_chunk)
         del scores, dq_chunk, dw_chunk
+    if skip_gradients:
+        # Initial forward under full recompute discards saved_tensors via checkpoint
+        # pack_hook; return lightweight placeholders with matching shape/dtype/device.
+        return losses.sum(), (
+            q.new_empty(1).expand_as(q),
+            k.new_empty(1).expand_as(k),
+            weights.new_empty(1).expand_as(weights),
+        )
     return losses.sum(), (dq, dk.to(k.dtype), dw)
 
 
@@ -876,8 +950,22 @@ class _CSA2IndexerLoss(torch.autograd.Function):
         options,
     ):
         """Evaluate the objective and retain its unscaled indexer gradients."""
+        recompute_ctx = get_csa2_recompute_context()
+        skip_gradients = recompute_ctx is not None and not recompute_ctx.is_replay
         loss, gradients = _precompute_indexer_loss(
-            q, k, weights, teacher_q, teacher_k, lse, ids, counts, starts, visible, divisor, options
+            q,
+            k,
+            weights,
+            teacher_q,
+            teacher_k,
+            lse,
+            ids,
+            counts,
+            starts,
+            visible,
+            divisor,
+            options,
+            skip_gradients=skip_gradients,
         )
         ctx.save_for_backward(*gradients)
         return loss
@@ -919,7 +1007,7 @@ class _CSA2IndexerSparseAttn(torch.autograd.Function):
         query_shape,
     ):
         """Evaluate sparse attention and its detached teacher objective."""
-        width, mode, block_size, scale, coefficient = options
+        width, mode, block_size, scale, coefficient = options[:5]
         kv = torch.cat((local, global_kv))
         out, lse, _ = fused_sparse_attention._csa_fwd_flash_mla(
             q, kv, indices, scale, attn_sink=sink, topk_length=topk_length
@@ -948,6 +1036,8 @@ class _CSA2IndexerSparseAttn(torch.autograd.Function):
             if sparse
             else fused_csa_window_lse(teacher_q, local, sink, window, scale)
         )
+        recompute_ctx = get_csa2_recompute_context()
+        skip_gradients = recompute_ctx is not None and not recompute_ctx.is_replay
         loss, gradients = _precompute_indexer_loss(
             iq,
             ik,
@@ -962,6 +1052,7 @@ class _CSA2IndexerSparseAttn(torch.autograd.Function):
             divisor,
             options,
             full_lse=sparse,
+            skip_gradients=skip_gradients,
         )
         if topk_length is not None:
             indices = indices.clamp_min(0)
@@ -1096,7 +1187,15 @@ def fused_csa2_indexer_sparse_attn(
         divisor,
         ids,
         counts,
-        (width, mode, block_size, softmax_scale, loss_coeff),
+        (
+            width,
+            mode,
+            block_size,
+            softmax_scale,
+            loss_coeff,
+            inputs.indexer_chunk_mb,
+            inputs.query_chunk_size,
+        ),
         (seq_len, batch) if inputs.thd_layout is None else None,
     )
     if inputs.thd_layout is None:
@@ -1184,5 +1283,13 @@ def fused_csa2_indexer_loss(
         starts,
         visible,
         divisor,
-        (width, mode, block_size, softmax_scale, loss_coeff),
+        (
+            width,
+            mode,
+            block_size,
+            softmax_scale,
+            loss_coeff,
+            inputs.indexer_chunk_mb,
+            inputs.query_chunk_size,
+        ),
     )

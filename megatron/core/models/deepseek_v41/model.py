@@ -165,6 +165,7 @@ class DeepSeekV41Model(HybridModel):
                 if capture_layers is not None
                 else None
             ),
+            owns_input_leaf=incoming is not None,
         )
         output = super().forward(
             input_ids,

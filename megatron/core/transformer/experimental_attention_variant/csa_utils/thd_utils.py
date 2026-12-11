@@ -8,12 +8,66 @@ padded cumulative lengths describe physical addresses. As in DSv4, a dummy
 sequence registered in both sets of prefixes is processed as an ordinary sequence.
 """
 
+from collections import OrderedDict
 from dataclasses import dataclass
 
 import torch
 from torch import Tensor
 
 from megatron.core.packed_seq_params import PackedSeqParams
+from megatron.core.transformer.cuda_graphs import is_graph_capturing
+
+_THD_CACHE_MAX = 8
+_THD_LAYOUT_CACHE: OrderedDict[tuple, tuple[Tensor, Tensor, "CSA2THDLayout", dict[int, "CSA2THDCompressionLayout"]]] = (
+    OrderedDict()
+)
+
+
+def _tensor_identity(t: Tensor) -> tuple:
+    return (t.data_ptr(), t._version, tuple(t.shape), tuple(t.stride()), t.dtype, str(t.device))
+
+
+def _make_thd_cache_key(
+    packed_seq_params: PackedSeqParams,
+    total_tokens: int,
+    cp_group: torch.distributed.ProcessGroup | None,
+) -> tuple | None:
+    if packed_seq_params.qkv_format != "thd" or type(total_tokens) is not int or total_tokens < 0:
+        return None
+    cu_q = packed_seq_params.cu_seqlens_q
+    cu_kv = packed_seq_params.cu_seqlens_kv
+    phys_q = cu_q if packed_seq_params.cu_seqlens_q_padded is None else packed_seq_params.cu_seqlens_q_padded
+    phys_kv = cu_kv if packed_seq_params.cu_seqlens_kv_padded is None else packed_seq_params.cu_seqlens_kv_padded
+    if not all(isinstance(t, Tensor) and t.ndim == 1 for t in (cu_q, cu_kv, phys_q, phys_kv)):
+        return None
+    if cu_q.is_cuda and (torch.cuda.is_current_stream_capturing() or is_graph_capturing()):
+        return None
+    if (
+        phys_q.shape != cu_q.shape
+        or phys_q.dtype != cu_q.dtype
+        or phys_q.device != cu_q.device
+        or _tensor_identity(cu_q) != _tensor_identity(cu_kv)
+        or _tensor_identity(phys_q) != _tensor_identity(phys_kv)
+    ):
+        return None
+    if (
+        type(packed_seq_params.max_seqlen_q) is not int
+        or packed_seq_params.max_seqlen_q < 0
+        or packed_seq_params.max_seqlen_q != packed_seq_params.max_seqlen_kv
+    ):
+        return None
+    group = packed_seq_params.cp_group if packed_seq_params.cp_group is not None else cp_group
+    cp_size, cp_rank = (group.size(), group.rank()) if group is not None else (1, 0)
+    if packed_seq_params.local_cp_size not in (None, cp_size):
+        return None
+    return (
+        *_tensor_identity(cu_q),
+        *_tensor_identity(phys_q),
+        total_tokens,
+        packed_seq_params.max_seqlen_q,
+        cp_rank,
+        cp_size,
+    )
 
 
 def batch_of_row(cu_seqlens_q: Tensor, total_q: int | None = None) -> Tensor:
@@ -190,6 +244,19 @@ class CSA2THDLayout:
         """Physical capacity across all equal-sized CP partitions."""
         return self.cp_size * self.total_tokens
 
+    @property
+    def all_valid(self) -> bool:
+        """Whether every physical token slot on this rank is valid (cached once per snapshot)."""
+        if self.valid_tokens.is_cuda and (
+            torch.cuda.is_current_stream_capturing() or is_graph_capturing()
+        ):
+            return False
+        cached = getattr(self, "_all_valid", None)
+        if cached is None:
+            cached = bool(self.valid_tokens.all().item())
+            object.__setattr__(self, "_all_valid", cached)
+        return cached
+
     def for_compression(self, ratio: int) -> CSA2THDCompressionLayout:
         """Build canonical global r1/r2 groups without crossing sequence boundaries.
 
@@ -198,6 +265,12 @@ class CSA2THDLayout:
         """
         if type(ratio) is not int or ratio not in (1, 2):
             raise ValueError("CSA2 THD compression ratio must be 1 or 2")
+        cache_key = getattr(self, "_cache_key", None)
+        if cache_key is not None and cache_key in _THD_LAYOUT_CACHE:
+            comp_map = _THD_LAYOUT_CACHE[cache_key][3]
+            cached_comp = comp_map.get(ratio)
+            if cached_comp is not None:
+                return cached_comp
         num_sequences = self.cu_seqlens.numel() - 1
         capacity = get_thd_compressed_capacity(
             self.global_total_tokens, self.max_seqlen, num_sequences, ratio
@@ -219,7 +292,7 @@ class CSA2THDLayout:
         positions = (local_groups.to(torch.int64) * ratio).masked_fill(~valid_groups, 0)
         sequence_ids = sequence_ids.masked_fill(~assigned, -1)
 
-        return CSA2THDCompressionLayout(
+        comp = CSA2THDCompressionLayout(
             ratio=ratio,
             total_tokens=self.global_total_tokens,
             capacity=capacity,
@@ -231,6 +304,9 @@ class CSA2THDLayout:
             source_indices=sources,
             valid_groups=valid_groups,
         )
+        if cache_key is not None and cache_key in _THD_LAYOUT_CACHE:
+            _THD_LAYOUT_CACHE[cache_key][3][ratio] = comp
+        return comp
 
     def validate_compatible(
         self,
@@ -243,6 +319,10 @@ class CSA2THDLayout:
         Snapshotted prefixes also detect in-place mutation of the caller's
         original metadata. CUDA value comparisons remain on the device.
         """
+        cache_key = getattr(self, "_cache_key", None)
+        if cache_key is not None and cache_key in _THD_LAYOUT_CACHE:
+            if _make_thd_cache_key(packed_seq_params, total_tokens, cp_group) == cache_key:
+                return
         other = build_csa2_thd_layout(packed_seq_params, total_tokens, cp_group=cp_group)
         self.validate_layout(other)
 
@@ -272,6 +352,7 @@ def build_csa2_thd_layout(
     total_tokens: int,
     *,
     cp_group: torch.distributed.ProcessGroup | None = None,
+    cache: bool = False,
 ) -> CSA2THDLayout:
     """Resolve local token validity and positions from global packed prefixes.
 
@@ -281,10 +362,17 @@ def build_csa2_thd_layout(
         total_tokens: Local physical token capacity, including padding. With CP,
             ranks own equal contiguous intervals of the global packed buffer.
         cp_group: Static CP group when it is not specified by the packed metadata.
+        cache: Reuse validated immutable snapshots across layers of the same microbatch.
 
     Returns:
         An independent metadata snapshot with token validity and positions.
     """
+    cache_key = _make_thd_cache_key(packed_seq_params, total_tokens, cp_group) if cache else None
+    if cache_key is not None:
+        hit = _THD_LAYOUT_CACHE.get(cache_key)
+        if hit is not None:
+            _THD_LAYOUT_CACHE.move_to_end(cache_key)
+            return hit[2]
     if packed_seq_params.qkv_format != "thd":
         raise ValueError("CSA2 THD layout requires qkv_format='thd'")
     if type(total_tokens) is not int or total_tokens < 0:
@@ -352,7 +440,7 @@ def build_csa2_thd_layout(
     )
     sequence_ids, positions, valid_tokens = get_thd_token_metadata(cu_q, physical_q, rows)
 
-    return CSA2THDLayout(
+    layout = CSA2THDLayout(
         total_tokens=total_tokens,
         max_seqlen=max_seqlen,
         cu_seqlens=cu_q,
@@ -363,6 +451,19 @@ def build_csa2_thd_layout(
         cp_rank=cp_rank,
         cp_size=cp_size,
     )
+    if cache_key is not None:
+        raw_cu = packed_seq_params.cu_seqlens_q
+        raw_phys = (
+            raw_cu
+            if packed_seq_params.cu_seqlens_q_padded is None
+            else packed_seq_params.cu_seqlens_q_padded
+        )
+        # Retain strong refs to caller prefix tensors so data_ptr cannot be ABA-recycled while cached.
+        object.__setattr__(layout, "_cache_key", cache_key)
+        _THD_LAYOUT_CACHE[cache_key] = (raw_cu, raw_phys, layout, {})
+        while len(_THD_LAYOUT_CACHE) > _THD_CACHE_MAX:
+            _THD_LAYOUT_CACHE.popitem(last=False)
+    return layout
 
 
 def get_window_topk_idxs_thd(window_size: int, cu_seqlens: Tensor, *, total_q: int) -> Tensor:

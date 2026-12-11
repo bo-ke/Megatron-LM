@@ -106,6 +106,125 @@ class EngramEmbedding(EPShardedMultiTableEmbedding):
         return super().forward(ids.unsqueeze(-1)).squeeze(-2)
 
 
+def _engram_gate_chunk(
+    h_bf16: torch.Tensor,
+    kv_bf16: torch.Tensor,
+    q_weight: torch.Tensor,
+    k_weight: torch.Tensor,
+    mask_c: torch.Tensor | None,
+    n: int,
+    hidden_size: int,
+    eps: float,
+) -> torch.Tensor:
+    key_c, val_c = kv_bf16.split([n * hidden_size, hidden_size], dim=-1)
+    key_c = key_c.float().unflatten(-1, (n, hidden_size))
+    h_c = h_bf16.float().unflatten(-1, (n, hidden_size))
+    rstd = (h_c.square().mean(-1) + eps).rsqrt() * (key_c.square().mean(-1) + eps).rsqrt()
+    gamma = (q_weight.float() * k_weight.float()).view(n, hidden_size)
+    dot = (h_c * gamma * key_c).sum(-1)
+    dot = dot * rstd * hidden_size**-0.5
+    gate = torch.sigmoid(torch.copysign(dot.abs().clamp_min(1e-6).sqrt(), dot))
+    if mask_c is not None:
+        gate = gate.masked_fill(~mask_c.transpose(0, 1).unsqueeze(-1), 0)
+    return (h_c + gate.unsqueeze(-1) * val_c.float().unsqueeze(-2)).flatten(-2).to(h_bf16.dtype)
+
+
+class _ChunkedEngramGateFn(torch.autograd.Function):
+    """Evaluate FP32 Engram gating in sequence chunks to bound transient FP32 activation memory."""
+
+    @staticmethod
+    def forward(
+        ctx, hidden_states, kv, q_weight, k_weight, token_mask, n, hidden_size, eps, chunk
+    ):
+        ctx.n = n
+        ctx.hidden_size = hidden_size
+        ctx.eps = eps
+        ctx.chunk = chunk
+        ctx.has_mask = token_mask is not None
+        if token_mask is not None:
+            ctx.save_for_backward(hidden_states, kv, q_weight, k_weight, token_mask)
+        else:
+            ctx.save_for_backward(hidden_states, kv, q_weight, k_weight)
+        seq_len = hidden_states.shape[0]
+        out = torch.empty_like(hidden_states)
+        with torch.no_grad():
+            for s0 in range(0, seq_len, chunk):
+                s1 = min(s0 + chunk, seq_len)
+                mask_c = None if token_mask is None else token_mask[:, s0:s1]
+                out[s0:s1] = _engram_gate_chunk(
+                    hidden_states[s0:s1],
+                    kv[s0:s1],
+                    q_weight,
+                    k_weight,
+                    mask_c,
+                    n,
+                    hidden_size,
+                    eps,
+                )
+        return out
+
+    @staticmethod
+    def backward(ctx, grad_out):
+        if ctx.has_mask:
+            hidden_states, kv, q_weight, k_weight, token_mask = ctx.saved_tensors
+        else:
+            hidden_states, kv, q_weight, k_weight = ctx.saved_tensors
+            token_mask = None
+        seq_len = hidden_states.shape[0]
+        chunk = ctx.chunk
+        d_hidden = torch.empty_like(hidden_states) if ctx.needs_input_grad[0] else None
+        d_kv = torch.empty_like(kv) if ctx.needs_input_grad[1] else None
+        d_qw = torch.zeros_like(q_weight, dtype=torch.float32) if ctx.needs_input_grad[2] else None
+        d_kw = torch.zeros_like(k_weight, dtype=torch.float32) if ctx.needs_input_grad[3] else None
+
+        with torch.enable_grad():
+            for s0 in range(0, seq_len, chunk):
+                s1 = min(s0 + chunk, seq_len)
+                h_c = hidden_states[s0:s1].detach().requires_grad_(ctx.needs_input_grad[0])
+                kv_c = kv[s0:s1].detach().requires_grad_(ctx.needs_input_grad[1])
+                qw_c = q_weight.detach().float().requires_grad_(ctx.needs_input_grad[2])
+                kw_c = k_weight.detach().float().requires_grad_(ctx.needs_input_grad[3])
+                mask_c = None if token_mask is None else token_mask[:, s0:s1]
+                out_c = _engram_gate_chunk(
+                    h_c, kv_c, qw_c, kw_c, mask_c, ctx.n, ctx.hidden_size, ctx.eps
+                )
+                inputs = []
+                if ctx.needs_input_grad[0]:
+                    inputs.append(h_c)
+                if ctx.needs_input_grad[1]:
+                    inputs.append(kv_c)
+                if ctx.needs_input_grad[2]:
+                    inputs.append(qw_c)
+                if ctx.needs_input_grad[3]:
+                    inputs.append(kw_c)
+                grads = torch.autograd.grad(out_c, inputs, grad_out[s0:s1])
+                idx = 0
+                if ctx.needs_input_grad[0]:
+                    d_hidden[s0:s1] = grads[idx]
+                    idx += 1
+                if ctx.needs_input_grad[1]:
+                    d_kv[s0:s1] = grads[idx]
+                    idx += 1
+                if ctx.needs_input_grad[2]:
+                    d_qw.add_(grads[idx].float())
+                    idx += 1
+                if ctx.needs_input_grad[3]:
+                    d_kw.add_(grads[idx].float())
+                    idx += 1
+
+        return (
+            d_hidden,
+            d_kv,
+            None if d_qw is None else d_qw.to(q_weight.dtype),
+            None if d_kw is None else d_kw.to(k_weight.dtype),
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+
+
 class Engram(MegatronModule):
     """Context-gated n-gram memory added to all mHC streams before attention."""
 
@@ -135,23 +254,80 @@ class Engram(MegatronModule):
         if config.perform_initialization:
             config.init_method(self.wkv.weight)
 
-    def forward(self, hidden_states, hash_ids, token_mask=None):
+    def forward(
+        self,
+        hidden_states,
+        hash_ids,
+        token_mask=None,
+        *,
+        replay_cache: dict | None = None,
+        offload_pool=None,
+    ):
         """Preserve FP32 gating arithmetic and the reference signed-square-root gate."""
-        addresses = hash_ids[:, :, self.hash_index]
-        kv = self.wkv(self.embed(addresses).flatten(-2)).transpose(0, 1)
-        key, value = kv.split([self.n * self.hidden_size, self.hidden_size], dim=-1)
-        key = key.float().unflatten(-1, (self.n, self.hidden_size))
-        h = hidden_states.float().unflatten(-1, (self.n, self.hidden_size))
+        is_frozen_embed = isinstance(self.embed, nn.Module) and not any(
+            p.requires_grad for p in self.embed.parameters()
+        )
+        emb = None
+        if replay_cache is not None and is_frozen_embed:
+            if replay_cache["calls"] == 0:
+                addresses = hash_ids[:, :, self.hash_index]
+                with torch.no_grad():
+                    emb = self.embed(addresses).flatten(-2)
+                if emb.is_cuda and offload_pool is not None:
+                    d2h = offload_pool.d2h_stream(emb.device)
+                    pin = offload_pool.acquire(tuple(emb.shape), emb.dtype)
+                    d2h.wait_stream(torch.cuda.current_stream(emb.device))
+                    ev = torch.cuda.Event()
+                    with torch.no_grad(), torch.cuda.stream(d2h):
+                        pin.copy_(emb.detach(), non_blocking=True)
+                        ev.record(d2h)
+                    emb.record_stream(d2h)
+                    replay_cache["emb_cpu"] = (pin, ev, True)
+                else:
+                    replay_cache["emb_cpu"] = (
+                        emb.detach().to("cpu", non_blocking=False),
+                        None,
+                        False,
+                    )
+                replay_cache["calls"] = 1
+            elif replay_cache["emb_cpu"] is not None:
+                pin, ev, from_pool = replay_cache["emb_cpu"]
+                cur = torch.cuda.current_stream(hidden_states.device)
+                if ev is not None:
+                    cur.wait_event(ev)
+                emb = pin.to(hidden_states.device, non_blocking=True)
+                replay_cache["emb_cpu"] = None
+                if from_pool and offload_pool is not None:
+                    h2d_ev = torch.cuda.Event()
+                    h2d_ev.record(cur)
+                    offload_pool.release_after(h2d_ev, pin)
+                replay_cache["calls"] += 1
+        if emb is None:
+            addresses = hash_ids[:, :, self.hash_index]
+            emb = self.embed(addresses).flatten(-2)
+
+        kv = self.wkv(emb).transpose(0, 1)
         eps = self.config.layernorm_epsilon
-        rstd = (h.square().mean(-1) + eps).rsqrt() * (key.square().mean(-1) + eps).rsqrt()
-        gamma = (self.q_weight.float() * self.k_weight.float()).view(self.n, self.hidden_size)
-        dot = (h * gamma * key).sum(-1)
-        dot = dot * rstd * self.hidden_size**-0.5
-        gate = torch.sigmoid(torch.copysign(dot.abs().clamp_min(1e-6).sqrt(), dot))
-        if token_mask is not None:
-            gate = gate.masked_fill(~token_mask.transpose(0, 1).unsqueeze(-1), 0)
-        return (
-            (h + gate.unsqueeze(-1) * value.float().unsqueeze(-2))
-            .flatten(-2)
-            .to(hidden_states.dtype)
+        chunk = int(getattr(self.config, "engram_chunk_size", 4096))
+        if chunk <= 0 or hidden_states.shape[0] <= chunk:
+            return _engram_gate_chunk(
+                hidden_states,
+                kv,
+                self.q_weight,
+                self.k_weight,
+                token_mask,
+                self.n,
+                self.hidden_size,
+                eps,
+            )
+        return _ChunkedEngramGateFn.apply(
+            hidden_states,
+            kv,
+            self.q_weight,
+            self.k_weight,
+            token_mask,
+            self.n,
+            self.hidden_size,
+            eps,
+            chunk,
         )

@@ -3,13 +3,18 @@
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
-from typing import Optional, Protocol
+from typing import Any, Optional, Protocol
 
 import torch
+from torch.utils.checkpoint import checkpoint as torch_checkpoint
 
 from megatron.core import utils
 from megatron.core.extensions.transformer_engine import HAVE_TE
+from megatron.core.fp4_utils import get_fp4_context
+from megatron.core.fp8_utils import get_fp8_context
 from megatron.core.inference.moe import InferenceGroupedGemmBackend
 from megatron.core.inference.moe.flashinfer_mxfp8 import (
     require_flashinfer_cutlass_mxfp8,
@@ -186,6 +191,39 @@ class MoESubmodules:
     experts: ExpertsBuilder
     shared_experts: SharedExpertsBuilder | None = None
     router: RouterBuilder = TopKRouter
+
+
+_CKPT_EXPERTS_CTX: ContextVar[tuple[Any, int] | None] = ContextVar(
+    "_CKPT_EXPERTS_CTX", default=None
+)
+
+
+@contextmanager
+def moe_checkpoint_experts_context(config: Any, layer_id: int):
+    """Inner-checkpoint routed experts (and non-overlapped shared experts) inside an eager MoE layer."""
+    token = _CKPT_EXPERTS_CTX.set((config, layer_id))
+    try:
+        yield
+    finally:
+        _CKPT_EXPERTS_CTX.reset(token)
+
+
+def _checkpoint_expert_fn(fn, cfg: Any, tp_group, *args):
+    use_fp4 = bool(getattr(cfg, "fp4", False))
+    use_te_ckpt = (bool(getattr(cfg, "fp8", False)) or use_fp4) and not (
+        bool(getattr(cfg, "fp8", False))
+        and not use_fp4
+        and getattr(cfg, "disable_parameter_transpose_cache", False)
+        and getattr(cfg, "fp8_recipe", None) in ("blockwise", "mxfp8")
+    )
+    if use_te_ckpt:
+        from megatron.core.extensions.transformer_engine import te_checkpoint
+        from megatron.core.tensor_parallel.random import get_cuda_rng_tracker
+
+        return te_checkpoint(fn, False, get_cuda_rng_tracker, tp_group, *args, use_reentrant=False)
+    from megatron.core.transformer.stateful_module import _checkpoint_contexts
+
+    return torch_checkpoint(fn, *args, use_reentrant=False, context_fn=_checkpoint_contexts)
 
 
 class BaseMoELayer(MegatronModule, ABC):
@@ -683,9 +721,22 @@ class MoELayer(TEPartialCaptureMoEMixin, BaseMoELayer):
         shared_expert_output = None
         if self.use_shared_expert and not self.shared_expert_overlap:
             # Compute the shared expert separately when not overlapped with communication.
+            ckpt_ctx = _CKPT_EXPERTS_CTX.get()
             if self.shared_experts_recompute:
                 shared_expert_output = precision_aware_checkpoint(
                     apply_module(self.shared_experts), self.config, self.tp_group, hidden_states
+                )
+            elif ckpt_ctx is not None and self.training and torch.is_grad_enabled():
+                cfg, layer_id = ckpt_ctx
+                shared_fn = apply_module(self.shared_experts)
+                quant_ctx = get_fp4_context if getattr(cfg, "fp4", False) else get_fp8_context
+
+                def _shared_only(inp):
+                    with quant_ctx(cfg, layer_id):
+                        return shared_fn(inp)
+
+                shared_expert_output = _checkpoint_expert_fn(
+                    _shared_only, cfg, self.tp_group, hidden_states
                 )
             else:
                 shared_expert_output = apply_module(self.shared_experts)(hidden_states)
@@ -722,9 +773,31 @@ class MoELayer(TEPartialCaptureMoEMixin, BaseMoELayer):
                 expert_kwargs["output_buffer"] = output_buffer
             if grad_input_buffer is not None:
                 expert_kwargs["grad_input_buffer"] = grad_input_buffer
-            expert_output, mlp_bias = apply_module(self.experts)(
-                dispatched_input, tokens_per_expert, permuted_probs, **expert_kwargs
-            )
+            experts_fn = apply_module(self.experts)
+            ckpt_ctx = _CKPT_EXPERTS_CTX.get()
+            if ckpt_ctx is not None and self.training and torch.is_grad_enabled():
+                cfg, layer_id = ckpt_ctx
+                quant_ctx = get_fp4_context if getattr(cfg, "fp4", False) else get_fp8_context
+
+                def _experts_only(inp, tpe, pprobs):
+                    with quant_ctx(cfg, layer_id):
+                        out, bias = experts_fn(inp, tpe, pprobs, **expert_kwargs)
+                    assert bias is None, f"mlp_bias is not supported for {type(self.token_dispatcher)}"
+                    return out
+
+                expert_output = _checkpoint_expert_fn(
+                    _experts_only,
+                    cfg,
+                    self.tp_group,
+                    dispatched_input,
+                    tokens_per_expert,
+                    permuted_probs,
+                )
+                mlp_bias = None
+            else:
+                expert_output, mlp_bias = experts_fn(
+                    dispatched_input, tokens_per_expert, permuted_probs, **expert_kwargs
+                )
         assert mlp_bias is None, f"mlp_bias is not supported for {type(self.token_dispatcher)}"
         output = self.token_dispatcher.combine_preprocess(expert_output)
 

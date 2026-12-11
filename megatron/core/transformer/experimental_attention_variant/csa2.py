@@ -383,7 +383,11 @@ class CSA2Compressor(MegatronModule):
             if x.ndim != 3 or x.shape[1] != 1:
                 raise ValueError("CSA2 THD compressor expects [total_tokens, 1, hidden].")
             if thd_layout is None:
-                thd_layout = build_csa2_thd_layout(packed_seq_params, x.shape[0])
+                thd_layout = build_csa2_thd_layout(
+                    packed_seq_params,
+                    x.shape[0],
+                    cache=getattr(self.config, "csa2_fast_thd_layout", False),
+                )
             elif packed_seq_params is not None:
                 thd_layout.validate_compatible(packed_seq_params, x.shape[0])
             if x.shape[0] != thd_layout.total_tokens or x.device != thd_layout.valid_tokens.device:
@@ -843,6 +847,7 @@ class CSA2Indexer(MegatronModule):
                     self.compress_ratio,
                     thd_layout=thd_layout,
                     compressed_layout=compressed_layout,
+                    config=self.config,
                 ),
                 topk_blocks=self.config.csa2_candidate_topk_blocks,
                 block_size=self.config.csa2_candidate_block_size,
@@ -931,7 +936,13 @@ class CSA2Indexer(MegatronModule):
         # same tensors under no_grad; supervised consumers retain the K owner edge.
         inputs = (
             prepare_csa2_indexer_inputs(
-                q, k, weights, self.compress_ratio, **score_kwargs, k_flat=indexer_k_flat
+                q,
+                k,
+                weights,
+                self.compress_ratio,
+                **score_kwargs,
+                k_flat=indexer_k_flat,
+                config=self.config,
             )
             if fused_topk or return_loss_inputs
             else None
@@ -1612,6 +1623,8 @@ class CompressedSparseAttention2(MegatronModule):
         elif boundary_hidden is not None or boundary_kv is not None:
             raise ValueError("CSA2 boundary tensors require a CP group larger than one")
         is_thd = packed_seq_params is not None
+        fast_thd = bool(getattr(self.config, "csa2_fast_thd_layout", False))
+        skip_mask = False
         if is_thd:
             if packed_seq_params.qkv_format != "thd":
                 raise NotImplementedError("CSA2 packed sequences require qkv_format='thd'.")
@@ -1619,7 +1632,7 @@ class CompressedSparseAttention2(MegatronModule):
                 raise ValueError("CSA2 THD expects query [T, heads, dim] and key [T, 1, dim].")
             if thd_layout is None:
                 thd_layout = build_csa2_thd_layout(
-                    packed_seq_params, query.shape[0], cp_group=cp_group
+                    packed_seq_params, query.shape[0], cp_group=cp_group, cache=fast_thd
                 )
             else:
                 thd_layout.validate_compatible(packed_seq_params, query.shape[0], cp_group)
@@ -1630,11 +1643,13 @@ class CompressedSparseAttention2(MegatronModule):
                 raise ValueError(
                     "CSA2 THD hidden states and query latents must have shape [T, 1, dim]."
                 )
-            invalid = ~thd_layout.valid_tokens[:, None, None]
-            query = query.masked_fill(invalid, 0)
-            key = key.masked_fill(invalid, 0)
-            x = x.masked_fill(invalid, 0)
-            qr = qr.masked_fill(invalid, 0)
+            skip_mask = fast_thd and cp_size > 1 and thd_layout.all_valid
+            if not skip_mask:
+                invalid = ~thd_layout.valid_tokens[:, None, None]
+                query = query.masked_fill(invalid, 0)
+                key = key.masked_fill(invalid, 0)
+                x = x.masked_fill(invalid, 0)
+                qr = qr.masked_fill(invalid, 0)
         elif thd_layout is not None:
             raise ValueError("CSA2 THD layout requires packed sequence metadata.")
         elif query.ndim != 4 or query.shape[0] == 0:
@@ -1692,7 +1707,7 @@ class CompressedSparseAttention2(MegatronModule):
             output, indexer_loss = self._forward_attention(
                 query, local, indices, x, qr, csa2_state, use_indexer_loss
             )
-        if is_thd:
+        if is_thd and not skip_mask:
             output = output.masked_fill(~thd_layout.valid_tokens[:, None], 0)
         if indexer_loss is not None:
             # The tracker averages microbatches, so report a token mean in either

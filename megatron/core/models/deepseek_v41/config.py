@@ -50,6 +50,39 @@ class DeepSeekV41Config(MLATransformerConfig):
     engram_config: EngramConfig | None = None
     """Conditional-memory modules; None constructs a backbone without Engram."""
 
+    csa2_fast_compact: bool = True
+    """Use O(K) / O(K log K) Top-K compaction instead of 2-pass full-row scan."""
+
+    csa2_cache_recompute: bool = True
+    """Cache discrete no_grad CSA2 selections across full-recompute replay."""
+
+    csa2_fast_thd_layout: bool = True
+    """Cache immutable CSA2THDLayout per microbatch and skip all-valid masks."""
+
+    csa2_score_chunk_mb: int = 256
+    """Score tile budget (MiB) per chunk in CSA2 candidate selection."""
+
+    csa2_indexer_chunk_mb: int = 256
+    """Score tile budget (MiB) per chunk in CSA2 indexer loss/reindex."""
+
+    csa2_indexer_query_chunk: int = 2048
+    """Maximum query rows per chunk in CSA2 indexer loss/reindex."""
+
+    engram_offload_threads: int = 8
+    """CPU threads used for offloaded frozen Engram index_select lookups."""
+
+    engram_chunk_size: int = 4096
+    """Sequence chunk size for FP32 Engram gating (<=0 disables chunking)."""
+
+    recompute_offload_inputs: bool = False
+    """Asynchronously offload 4xH full-recompute boundary inputs to pinned CPU RAM."""
+
+    recompute_skip_layers: str = ""
+    """Comma/range spec of odd physical MoE layer IDs skipping outer full recompute."""
+
+    recompute_experts_only_on_skip: bool = True
+    """Inner-checkpoint routed/shared expert MLPs on layers in recompute_skip_layers."""
+
     def __post_init__(self):
         if self.num_layers % 2 or self.num_layers <= 0:
             raise ValueError("V4.1 uses an attention/MoE pair for each logical block")
@@ -71,6 +104,15 @@ class DeepSeekV41Config(MLATransformerConfig):
             ids = self.engram_config.layer_ids
             if len(ids) != len(set(ids)) or any(i < 0 or i >= self.num_layers // 2 for i in ids):
                 raise ValueError("Engram layers must be distinct zero-based logical blocks")
+        if self.recompute_skip_layers:
+            from .hybrid_adapter import parse_layer_spec
+
+            parsed = parse_layer_spec(self.recompute_skip_layers, odd_only=True)
+            if parsed is not None and -1 not in parsed:
+                if any(i < 0 or i >= self.num_layers for i in parsed):
+                    raise ValueError(
+                        f"recompute_skip_layers out of [0, {self.num_layers}): {sorted(parsed)}"
+                    )
         super().__post_init__()
 
     @classmethod

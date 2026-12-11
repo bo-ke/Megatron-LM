@@ -220,6 +220,33 @@ class _LayerwiseAllGatherHandle:
         self.handles = None
 
 
+class _MultiCoalescedHandle:
+    """Composite waitable handle for dtype-split coalesced collectives."""
+
+    __slots__ = ("_handles",)
+
+    def __init__(self, handles: list) -> None:
+        self._handles = handles
+
+    def wait(self) -> None:
+        for h in self._handles:
+            h.wait()
+
+
+def _group_buckets_by_dtype(buckets: list, tensor_attr: str) -> list[list[tuple[int, object]]]:
+    groups: list[list[tuple[int, object]]] = []
+    by_dtype: dict[torch.dtype, list[tuple[int, object]]] = {}
+    for idx, bucket in enumerate(buckets):
+        dt = getattr(bucket, tensor_attr).dtype
+        grp = by_dtype.get(dt)
+        if grp is None:
+            grp = []
+            by_dtype[dt] = grp
+            groups.append(grp)
+        grp.append((idx, bucket))
+    return groups
+
+
 class _ParamAndGradBucketGroup:
     """
     Put multiple buckets into a group so that their communications can be aggregated together.
@@ -560,32 +587,36 @@ class _ParamAndGradBucketGroup:
                     bucket.grad_data.zero_()
                 self.param_gather_handle = None
         else:
-            # Standard distributed optimizer path: use _coalescing_manager.
-            # all_gather_into_tensor writes directly into a contiguous output buffer and
-            # does not need a copy-back step, so coalescing works correctly.
-            with _coalescing_manager(
-                self.intra_distributed_optimizer_instance_group, async_ops=async_op
-            ) as cm:
-                for idx, bucket in enumerate(self.buckets):
-                    if self.cached_param_buffer_shard_list[idx] is None:
-                        self.cached_param_buffer_shard_list[idx] = shard_buffer(
-                            bucket.param_data, self.intra_distributed_optimizer_instance_size
+            # Standard distributed optimizer path: use _coalescing_manager, splitting by dtype
+            # if mixed-dtype param buckets share a bucket group.
+            cms = []
+            for grp in _group_buckets_by_dtype(self.buckets, "param_data"):
+                with _coalescing_manager(
+                    self.intra_distributed_optimizer_instance_group, async_ops=async_op
+                ) as cm:
+                    for idx, bucket in grp:
+                        if self.cached_param_buffer_shard_list[idx] is None:
+                            self.cached_param_buffer_shard_list[idx] = shard_buffer(
+                                bucket.param_data, self.intra_distributed_optimizer_instance_size
+                            )
+                        local_data_view = self.cached_param_buffer_shard_list[idx][
+                            self.intra_distributed_optimizer_instance_rank
+                        ]
+                        if self.ddp_config.reuse_grad_buf_for_mxfp8_param_ag:
+                            bucket._stage_layerwise_mxfp8_params(
+                                local_data_view, self.intra_distributed_optimizer_instance_rank
+                            )
+                        dist_all_gather_func(
+                            bucket.param_data,
+                            local_data_view,
+                            group=self.intra_distributed_optimizer_instance_group,
+                            async_op=async_op,
                         )
-                    local_data_view = self.cached_param_buffer_shard_list[idx][
-                        self.intra_distributed_optimizer_instance_rank
-                    ]
-                    if self.ddp_config.reuse_grad_buf_for_mxfp8_param_ag:
-                        bucket._stage_layerwise_mxfp8_params(
-                            local_data_view, self.intra_distributed_optimizer_instance_rank
-                        )
-                    dist_all_gather_func(
-                        bucket.param_data,
-                        local_data_view,
-                        group=self.intra_distributed_optimizer_instance_group,
-                        async_op=async_op,
-                    )
+                cms.append(cm)
             if async_op:
-                self.param_gather_handle = cm
+                self.param_gather_handle = (
+                    cms[0] if len(cms) == 1 else _MultiCoalescedHandle(cms)
+                )
             else:
                 # When using `_coalescing_manager`, even if a synchronous op
                 # (async_op=False) is used, `cm` is not None. Manually set to None for
@@ -765,33 +796,42 @@ class _ParamAndGradBucketGroup:
         else:
             communication_group = self.data_parallel_group
 
-        # Coalesce communication kernels across buckets in the bucket group.
+        # Coalesce communication kernels across buckets in the bucket group, splitting by dtype
+        # if mixed-precision buckets (e.g. BF16 + FP32 under VPP) share a group.
+        dtype_groups = _group_buckets_by_dtype(self.buckets, "grad_data")
+
         grad_reduce_handle = None
-        with stream_context, _coalescing_manager(communication_group, async_ops=async_op) as cm:
-            for idx, bucket in enumerate(self.buckets):
-                if self.ddp_config.use_distributed_optimizer and not force_all_reduce:
-                    if self.cached_grad_buffer_shard_list[idx] is None:
-                        self.cached_grad_buffer_shard_list[idx] = shard_buffer(
-                            bucket.grad_data, self.intra_distributed_optimizer_instance_size
+        cms = []
+        for grp in dtype_groups:
+            with stream_context, _coalescing_manager(communication_group, async_ops=async_op) as cm:
+                for idx, bucket in grp:
+                    if self.ddp_config.use_distributed_optimizer and not force_all_reduce:
+                        if self.cached_grad_buffer_shard_list[idx] is None:
+                            self.cached_grad_buffer_shard_list[idx] = shard_buffer(
+                                bucket.grad_data, self.intra_distributed_optimizer_instance_size
+                            )
+                        local_data_view = self.cached_grad_buffer_shard_list[idx][
+                            self.intra_distributed_optimizer_instance_rank
+                        ]
+                        grad_reduce_handle = dist_reduce_scatter_func(
+                            local_data_view,
+                            bucket.grad_data,
+                            op=reduce_op,
+                            group=communication_group,
+                            async_op=async_op,
                         )
-                    local_data_view = self.cached_grad_buffer_shard_list[idx][
-                        self.intra_distributed_optimizer_instance_rank
-                    ]
-                    grad_reduce_handle = dist_reduce_scatter_func(
-                        local_data_view,
-                        bucket.grad_data,
-                        op=reduce_op,
-                        group=communication_group,
-                        async_op=async_op,
-                    )
-                else:
-                    if torch.distributed.get_rank() == 0 and force_all_reduce:
-                        logger.info(
-                            f"Performing reduction using all_reduce because {force_all_reduce=}"
+                    else:
+                        if torch.distributed.get_rank() == 0 and force_all_reduce:
+                            logger.info(
+                                f"Performing reduction using all_reduce because {force_all_reduce=}"
+                            )
+                        torch.distributed.all_reduce(
+                            bucket.grad_data,
+                            op=reduce_op,
+                            group=communication_group,
+                            async_op=async_op,
                         )
-                    torch.distributed.all_reduce(
-                        bucket.grad_data, op=reduce_op, group=communication_group, async_op=async_op
-                    )
+            cms.append(cm)
 
         # With multiple DistOpt instances, we need to all-reduce across instances.
         if (
@@ -800,27 +840,30 @@ class _ParamAndGradBucketGroup:
         ):
             assert self.inter_distributed_optimizer_instance_group is not None
             # Create a new coalescing manager for the inter-instance all-reduce.
-            with (
-                stream_context,
-                _coalescing_manager(
-                    self.inter_distributed_optimizer_instance_group, async_ops=async_op
-                ) as cm,
-            ):
-                for idx, bucket in enumerate(self.buckets):
-                    if self.cached_grad_buffer_shard_list[idx] is None:
-                        self.cached_grad_buffer_shard_list[idx] = shard_buffer(
-                            bucket.grad_data, self.intra_distributed_optimizer_instance_size
-                        )
-                    local_data_view = self.cached_grad_buffer_shard_list[idx][
-                        self.intra_distributed_optimizer_instance_rank
-                    ]
+            cms = []
+            for grp in dtype_groups:
+                with (
+                    stream_context,
+                    _coalescing_manager(
+                        self.inter_distributed_optimizer_instance_group, async_ops=async_op
+                    ) as cm,
+                ):
+                    for idx, bucket in grp:
+                        if self.cached_grad_buffer_shard_list[idx] is None:
+                            self.cached_grad_buffer_shard_list[idx] = shard_buffer(
+                                bucket.grad_data, self.intra_distributed_optimizer_instance_size
+                            )
+                        local_data_view = self.cached_grad_buffer_shard_list[idx][
+                            self.intra_distributed_optimizer_instance_rank
+                        ]
 
-                    torch.distributed.all_reduce(
-                        local_data_view,
-                        op=reduce_op,
-                        group=self.inter_distributed_optimizer_instance_group,
-                        async_op=async_op,
-                    )
+                        torch.distributed.all_reduce(
+                            local_data_view,
+                            op=reduce_op,
+                            group=self.inter_distributed_optimizer_instance_group,
+                            async_op=async_op,
+                        )
+                cms.append(cm)
 
         if async_op:
             # fp32-accum RS needs the distributed optimizer; else fall through (all-reduce -> cm).
@@ -837,7 +880,7 @@ class _ParamAndGradBucketGroup:
                 assert grad_reduce_handle is not None
                 self.grad_reduce_handle = grad_reduce_handle
             else:
-                self.grad_reduce_handle = cm
+                self.grad_reduce_handle = cms[0] if len(cms) == 1 else _MultiCoalescedHandle(cms)
         else:
             # When using `_coalescing_manager`, even if a synchronous op (async_op=False) is used,
             # `cm` is not None, which is different from when `_coalescing_manager` is not used in

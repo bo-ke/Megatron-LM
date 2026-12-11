@@ -8,7 +8,7 @@ checkpoint shapes and rank-local initialization that preserves replicated RNG.
 
 from __future__ import annotations
 
-from typing import Callable, Optional
+from typing import Any, Callable, Iterable, Optional
 
 import torch
 import torch.nn.functional as F
@@ -190,8 +190,99 @@ class EPShardedEmbeddingTable(MegatronModule):
         """Number of rows owned by this rank."""
         return self.row_end - self.row_start
 
+    def _run_cpu_embedding(self, local_row_ids: Tensor, cpu_weight: Tensor) -> Tensor:
+        nthreads = int(getattr(self.config, "engram_offload_threads", 8))
+        prev_threads = torch.get_num_threads()
+        if nthreads > 0 and nthreads != prev_threads:
+            torch.set_num_threads(nthreads)
+        try:
+            return F.embedding(local_row_ids, cpu_weight)
+        finally:
+            if nthreads > 0 and nthreads != prev_threads:
+                torch.set_num_threads(prev_threads)
+
+    def offload_to_cpu(self, cpu_slice: Tensor | None = None) -> bool:
+        """Replace frozen parameter storage with a host CPU tensor."""
+        w = self.weight
+        if w.requires_grad or w.numel() == 0 or getattr(self, "_cpu_weight", None) is not None:
+            return False
+        if cpu_slice is None:
+            cpu_slice = w.detach().to("cpu", non_blocking=False).contiguous()
+        else:
+            cpu_slice.copy_(w.detach(), non_blocking=False)
+        self._cpu_weight = cpu_slice
+        dummy = nn.Parameter(
+            torch.empty((0, w.shape[-1]), dtype=w.dtype, device=w.device),
+            requires_grad=False,
+        )
+        for attr in (
+            "allreduce",
+            "is_engram_embedding",
+            "is_embedding_or_output_parameter",
+            "sequence_parallel",
+        ):
+            if hasattr(w, attr):
+                setattr(dummy, attr, getattr(w, attr))
+        self.weight = dummy
+        return True
+
+    def _save_to_state_dict(self, destination, prefix, keep_vars):
+        cpu_w = getattr(self, "_cpu_weight", None)
+        if cpu_w is None:
+            return super()._save_to_state_dict(destination, prefix, keep_vars)
+        destination[f"{prefix}weight"] = cpu_w if keep_vars else cpu_w.detach()
+
+    def _load_from_state_dict(
+        self,
+        state_dict,
+        prefix,
+        local_metadata,
+        strict,
+        missing_keys,
+        unexpected_keys,
+        error_msgs,
+    ):
+        cpu_w = getattr(self, "_cpu_weight", None)
+        if cpu_w is None:
+            return super()._load_from_state_dict(
+                state_dict,
+                prefix,
+                local_metadata,
+                strict,
+                missing_keys,
+                unexpected_keys,
+                error_msgs,
+            )
+        key = f"{prefix}weight"
+        if key in state_dict:
+            val = state_dict.pop(key)
+            if tuple(val.shape) != tuple(cpu_w.shape):
+                error_msgs.append(
+                    f"size mismatch for {key}: copying a param with shape {tuple(val.shape)} "
+                    f"from checkpoint, the shape in current model is {tuple(cpu_w.shape)}."
+                )
+            else:
+                with torch.no_grad():
+                    cpu_w.copy_(val)
+        elif strict:
+            missing_keys.append(key)
+        if strict:
+            for k in list(state_dict.keys()):
+                if k.startswith(prefix):
+                    unexpected_keys.append(k)
+
     def forward(self, local_row_ids: Tensor) -> Tensor:
         """Look up owner-local row IDs."""
+        cpu_w = getattr(self, "_cpu_weight", None)
+        if cpu_w is not None:
+            if local_row_ids.numel() == 0:
+                return torch.empty(
+                    (*local_row_ids.shape, cpu_w.shape[-1]),
+                    dtype=cpu_w.dtype,
+                    device=local_row_ids.device,
+                )
+            out_cpu = self._run_cpu_embedding(local_row_ids.to("cpu"), cpu_w)
+            return out_cpu.to(local_row_ids.device, non_blocking=True)
         if self.deterministic_mode:
             return _DeterministicEmbedding.apply(self.weight, local_row_ids)
         return F.embedding(local_row_ids, self.weight)
@@ -210,12 +301,15 @@ class EPShardedEmbeddingTable(MegatronModule):
 
         replica_id = (0, get_pg_rank(self.tp_group), get_pg_rank(self.expt_dp_group))
         key = f"{prefix}weight"
+        tensor_data = getattr(self, "_cpu_weight", None)
+        if tensor_data is None:
+            tensor_data = self.weight
         return {
             key: ShardedTensor(
                 key=key,
-                data=self.weight,
-                dtype=self.weight.dtype,
-                local_shape=tuple(self.weight.shape),
+                data=tensor_data,
+                dtype=tensor_data.dtype,
+                local_shape=tuple(tensor_data.shape),
                 global_shape=tuple(global_shape),
                 global_offset=tuple(global_offset),
                 axis_fragmentations=None,
@@ -282,7 +376,14 @@ class EPShardedMultiTableEmbedding(MegatronModule):
     @property
     def local_parameter_count(self) -> int:
         """Local sparse parameter count."""
-        return sum(table.weight.numel() for table in self.tables)
+        return sum(
+            (
+                table._cpu_weight.numel()
+                if getattr(table, "_cpu_weight", None) is not None
+                else table.weight.numel()
+            )
+            for table in self.tables
+        )
 
     @property
     def global_parameter_count(self) -> int:
@@ -304,12 +405,74 @@ class EPShardedMultiTableEmbedding(MegatronModule):
             )
         return sharded_state_dict
 
+    def offload_to_cpu(self) -> int:
+        """Pack all frozen local table shards into one contiguous host CPU tensor."""
+        tables = list(self.tables)
+        if not tables or not all(
+            (not t.weight.requires_grad)
+            and getattr(t, "_cpu_weight", None) is None
+            and t.weight.numel() > 0
+            for t in tables
+        ):
+            return 0
+        total_rows = sum(t.weight.shape[0] for t in tables)
+        dim = tables[0].weight.shape[-1]
+        dtype = tables[0].weight.dtype
+        flat_cpu = torch.empty((total_rows, dim), dtype=dtype, device="cpu")
+        offsets: list[int] = []
+        cur = 0
+        for t in tables:
+            n = t.weight.shape[0]
+            offsets.append(cur)
+            t.offload_to_cpu(flat_cpu[cur : cur + n])
+            cur += n
+        self._cpu_flat_weight = flat_cpu
+        self._cpu_table_offsets = torch.tensor(offsets, dtype=torch.int64, device="cpu")
+        self._cpu_pinned_out = None
+        self._cpu_pinned_ev = None
+        return len(tables)
+
     def _lookup_received_requests(self, requests: Tensor, table_counts: list[int]) -> Tensor:
         """Look up owner-local rows, grouping the received requests by table.
 
         ``table_counts`` comes from the request-count exchange, so no extra host
         synchronization is needed on the owner-side critical path.
         """
+        flat_w = getattr(self, "_cpu_flat_weight", None)
+        if flat_w is not None:
+            n = requests.shape[0]
+            if n == 0:
+                return torch.empty(
+                    (0, self.embedding_dim), dtype=flat_w.dtype, device=requests.device
+                )
+            req_cpu = requests.to("cpu", non_blocking=False)
+            flat_idx = self._cpu_table_offsets[req_cpu[:, 0]] + req_cpu[:, 1]
+            prev_ev = getattr(self, "_cpu_pinned_ev", None)
+            if prev_ev is not None:
+                prev_ev.synchronize()
+            pin = getattr(self, "_cpu_pinned_out", None)
+            if pin is None or pin.shape[0] < n or pin.dtype != flat_w.dtype:
+                cap = max(n, int(n * 1.15))
+                pin = torch.empty(
+                    (cap, self.embedding_dim), dtype=flat_w.dtype, device="cpu", pin_memory=True
+                )
+                self._cpu_pinned_out = pin
+            pin_view = pin[:n]
+            nthreads = int(getattr(getattr(self, "config", None), "engram_offload_threads", 8))
+            prev_threads = torch.get_num_threads()
+            if nthreads > 0 and nthreads != prev_threads:
+                torch.set_num_threads(nthreads)
+            try:
+                torch.index_select(flat_w, 0, flat_idx, out=pin_view)
+            finally:
+                if nthreads > 0 and nthreads != prev_threads:
+                    torch.set_num_threads(prev_threads)
+            out_gpu = pin_view.to(requests.device, non_blocking=True)
+            ev = torch.cuda.Event()
+            ev.record(torch.cuda.current_stream(requests.device))
+            self._cpu_pinned_ev = ev
+            return out_gpu
+
         order = torch.argsort(requests[:, 0], stable=True)
         sorted_rows = requests[:, 1].index_select(0, order)
         values = []
@@ -427,3 +590,24 @@ class EPShardedMultiTableEmbedding(MegatronModule):
         output = torch.empty_like(sorted_embeddings)
         output.index_copy_(0, owner_order, sorted_embeddings)
         return output.view(*original_shape, self.embedding_dim)
+
+
+def offload_frozen_engram_tables_to_cpu(model_list: Iterable[Any]) -> int:
+    """Offload all frozen Engram embedding tables across ``model_list`` to host CPU RAM."""
+    moved = 0
+    handled_tables: set[int] = set()
+    chunks = list(model_list)
+    for chunk in chunks:
+        for mod in chunk.modules():
+            if isinstance(mod, EPShardedMultiTableEmbedding):
+                count = mod.offload_to_cpu()
+                if count:
+                    moved += count
+                    handled_tables.update(id(t) for t in mod.tables)
+        for mod in chunk.modules():
+            if isinstance(mod, EPShardedEmbeddingTable) and id(mod) not in handled_tables:
+                if mod.offload_to_cpu():
+                    moved += 1
+    if moved and torch.cuda.is_available():
+        torch.cuda.empty_cache()
+    return moved
