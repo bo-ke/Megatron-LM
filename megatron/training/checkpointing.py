@@ -1970,6 +1970,10 @@ def maybe_save_dataloader_state(
     if train_dataloader_state_dict is None:
         return
 
+    # On clusters with node-local disks, dp_rank 0 only creates the directory on its own node.
+    if dp_rank != 0 and '://' not in str(data_state_save_path):
+        ensure_directory_exists(data_state_save_path)
+
     dataloader_save_dict = {'dataloader_state_dict': train_dataloader_state_dict}
     maybe_msc.torch.save(dataloader_save_dict, data_state_save_path)
     global_rank = torch.distributed.get_rank() if torch.distributed.is_initialized() else 0
